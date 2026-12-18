@@ -1,0 +1,152 @@
+package com.example.carwithin
+
+// Only the authorized session owns the control key. Never log or save it.
+// v2.1 reuses the same authorized image channel but sends plain v21 start/info/chunk frames
+// (no legacy AES transform and no v20-only preparation/write commands).
+internal class NiuWindPhotoChannel(
+    override val boundContext: NiuLiveConnectionContext,
+    override val mtu: Int,
+    private val currentKey: () -> String?,
+) : NiuKqiBoundMixedWriteProvider, NiuBleNavigationModule {
+    override val connectionId = boundContext.generation
+    override val protocolVersion = boundContext.protocolVersion
+    override val checksum = NiuNavigationChecksumCapability(v3 = true, v4 = false)
+    override val target = requireNotNull(checksum.target)
+    override val navigationModule get() = this
+    override val supportsV21: Boolean get() = protocolVersion == 21
+    @Volatile private var stopped = false
+
+    private fun authorizedSession(): String? {
+        if (stopped || protocolVersion !in setOf(10, 20, 21) ||
+            protocolVersion != boundContext.protocolVersion ||
+            connectionId <= 0 || mtu !in 23..517) return null
+        return currentKey()
+    }
+
+    private fun key(): String? {
+        val session = authorizedSession() ?: return null
+        // v2.1 frames are not legacy-AES protected; a live authorized session reference is
+        // still required for readiness. 10/20 keep the exact 16-byte key check.
+        if (protocolVersion == 21) return session
+        return session.takeIf { runCatching { NiuKqiCrypto.keyBytes(it).size == 16 }.getOrDefault(false) }
+    }
+    override fun isReady() = key() != null
+    private fun transform(block: ByteArray, decrypt: Boolean): ByteArray? {
+        if (protocolVersion != 10 && protocolVersion != 20) return null
+        if (block.size != 16) return null
+        val secret = key() ?: return null
+        val hex = NiuKqiCrypto.bytesToHex(block)
+        return NiuKqiCrypto.hexToBytes(if (decrypt) NiuKqiCrypto.aesDecryptHex(hex, secret)
+            else NiuKqiCrypto.aesEncryptHex(hex, secret))
+    }
+    override fun protect(block: ByteArray) = transform(block, false)
+    override fun unprotect(block: ByteArray) = transform(block, true)
+    // Only these two navigation operations are allowed before the first photo.
+    enum class Preparation(val label: String, val command: Int) {
+        ENTER("进入图片导航", 0x22), STATUS("读取导航状态", 0x21);
+
+        fun reply(frame: ByteArray): Boolean? {
+            if (frame.size != 20 || frame[0].toInt() != 1 || frame[2].toInt() != 0 ||
+                frame.take(19).sum().toByte() != frame[19]) return null
+            val op = frame[1].toInt() and 255
+            return when (op) {
+                command + 0x80, command + 0x60 -> true
+                command + 0xA0, command + 0xC0 -> false
+                else -> null
+            }
+        }
+    }
+
+    fun prepareFrame(stage: Preparation): ByteArray? {
+        if (protocolVersion != 20) return null
+        val body = ByteArray(16)
+        body[0] = 0x44
+        if (stage == Preparation.ENTER) {
+            body[2] = 4
+            body[6] = 12
+        } else {
+            body[2] = 5
+        }
+        val encrypted = protect(body) ?: return null
+        val frame = byteArrayOf(1, stage.command.toByte(), 0) + encrypted
+        return frame + frame.sum().toByte()
+    }
+
+    override fun beginTransfer(start: NiuBleFileEvent.TransferStart) = false // two control replies required
+    override fun abortTransfer(reason: String) { stopped = true }
+    override fun wake() = Unit // routed by NiuKqiImageHandoff
+}
+
+internal fun niuWindPhotoValid(bytes: ByteArray, settings: NiuBleSettings): Boolean {
+    if (settings.photoOptions == null) return false
+    val limit = settings.photoMaxBytes
+    return settings.imageWidth in 64..1024 && settings.imageHeight in 64..1024 &&
+        bytes.size in 4..limit && bytes[bytes.size - 2] == 0xff.toByte() && bytes.last() == 0xd9.toByte() &&
+        niuBleJpegPreflight(niuBleInspectJpeg(bytes), settings.imageWidth, settings.imageHeight, bytes.size, limit).sendable
+}
+
+internal enum class NiuPhotoField(val title: String, val unit: String, val range: IntRange, val initial: Int) {
+    WIDTH("图片宽度", "px", 64..1024, 345),
+    HEIGHT("图片高度", "px", 64..1024, 255),
+    LIMIT("图片大小上限", "字节", 1024..9216, 9216),
+    FIRST("首图 JPEG 质量", "%", 1..100, 40),
+    NEXT("后续 JPEG 质量", "%", 1..100, 30),
+    INTERVAL("最短发送间隔", "ms", 0..60000, 300),
+    PAYLOAD("分片载荷上限", "字节", 64..501, 501),
+    GROUP("每组确认片数", "片", 1..30, 30);
+}
+
+internal enum class NiuPhotoModel(val title: String) {
+    WIND("小牛 NX 风速 2025 4.3 寸"), PLAY("小牛 NXT Play 2024 5 寸");
+
+    companion object { val sizePresets = listOf(4096, 6144, 9216) }
+
+    fun initial(field: NiuPhotoField) = if (this == WIND) field.initial else when (field) {
+        NiuPhotoField.LIMIT -> 3500
+        NiuPhotoField.FIRST -> 50
+        else -> field.initial
+    }
+}
+
+internal fun niuPhotoSizeLabel(bytes: Int): String {
+    val kib = if (bytes % 1024 == 0) (bytes / 1024).toString()
+        else String.format(java.util.Locale.ROOT, "%.2f", bytes / 1024.0)
+    return "$kib KiB · $bytes 字节"
+}
+
+internal data class NiuPhotoOptions(
+    val model: NiuPhotoModel = NiuPhotoModel.WIND,
+    val values: Map<NiuPhotoField, Int> = emptyMap(),
+    val skipSame: Boolean = model != NiuPhotoModel.PLAY,
+    val adaptive: Boolean = false,
+    val adaptiveTransfer: Boolean = false,
+    val autoReconnect: Boolean = false,
+) {
+    operator fun get(field: NiuPhotoField): Int =
+        values[field]?.takeIf { it in field.range } ?: model.initial(field)
+
+    fun intervalMs(chunks: Int): Long {
+        val base = get(NiuPhotoField.INTERVAL)
+        return if (adaptive) base + (if (chunks > 8) 200L else if (chunks > 6) 100L else 0L) else base.toLong()
+    }
+
+    fun remainingDelayMs(chunks: Int, elapsedMs: Long): Long =
+        (intervalMs(chunks) - elapsedMs).coerceAtLeast(0L)
+
+    fun applyTo(base: NiuBleSettings) = base.copy(
+        imageProfile = NiuBleImageProfile.ADAPTIVE_NAVIGATION, protocolVersion = 0,
+        imageWidth = get(NiuPhotoField.WIDTH), imageHeight = get(NiuPhotoField.HEIGHT),
+        firstQuality = get(NiuPhotoField.FIRST), subsequentQuality = get(NiuPhotoField.NEXT),
+        payloadLimit = get(NiuPhotoField.PAYLOAD), ackGroupSize = get(NiuPhotoField.GROUP),
+        photoOptions = this,
+    )
+}
+
+internal val NiuBleSettings.photoMaxBytes: Int
+    get() = photoOptions?.get(NiuPhotoField.LIMIT) ?: NiuBleAdaptiveMaxImageBytes
+
+internal fun NiuBleSettings.withPhotoLimit(limit: Int): NiuBleSettings {
+    val options = photoOptions ?: return this
+    val clamped = limit.coerceIn(NiuPhotoField.LIMIT.range.first, NiuPhotoField.LIMIT.range.last)
+    return copy(photoOptions = options.copy(values = options.values + (NiuPhotoField.LIMIT to clamped)))
+}
